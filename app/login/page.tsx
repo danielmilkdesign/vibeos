@@ -280,6 +280,10 @@ export default function LoginPage() {
               </button>
             </form>
 
+            <a href="/forgot-password" className="mt-4 inline-block rounded text-sm text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+              Esqueceu a senha?
+            </a>
+
             {/* Indicador de Status / Sessão Segura */}
             <div className="mt-6 pt-5 border-t border-[#1E293B]/70 flex items-center justify-between text-[11px] text-[#64748B]">
               <div className="flex items-center gap-1.5">
