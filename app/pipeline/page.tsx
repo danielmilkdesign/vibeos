@@ -14,8 +14,9 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../lib/auth-context';
 import { useCrmCollection } from '../../lib/crm-client';
+import { getStoredData } from '../../lib/crm-store';
 import { canonicalStage, commercialMetrics, filterOpportunities, PIPELINE_STAGES } from '../../lib/commercial-domain';
-import { Opportunity, Company } from '../../types/crm';
+import { Opportunity, Company, Lead } from '../../types/crm';
 
 interface KanbanColumn {
   id: string;
@@ -26,7 +27,13 @@ export default function PipelinePage() {
   const { user } = useAuth();
   const [opportunities, saveOpportunities] = useCrmCollection<Opportunity[]>('vibe_opps', []);
   const [companies] = useCrmCollection<Company[]>('vibe_companies', []);
+  const [leads, saveLeads] = useCrmCollection<Lead[]>('vibe_leads', []);
   const [saveError, setSaveError] = useState('');
+  const [clearingQualified, setClearingQualified] = useState(false);
+  const [clearStatus, setClearStatus] = useState('');
+  const [copyStatus, setCopyStatus] = useState('');
+  const [pendingLeadId, setPendingLeadId] = useState<string | null>(null);
+  const [confirmingSend, setConfirmingSend] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [segmentFilter, setSegmentFilter] = useState('ALL');
   const [isNewOppModalOpen, setIsNewOppModalOpen] = useState(false);
@@ -51,6 +58,58 @@ export default function PipelinePage() {
   const weightedPercent = totalPipeline > 0 ? ((weightedValue / totalPipeline) * 100).toFixed(0) : '0';
 
   const columns: readonly KanbanColumn[] = PIPELINE_STAGES;
+  const qualifiedCount = opportunities.filter(opp => canonicalStage(opp.stage) === 'QUALIFICADO').length;
+  const canClearQualified = user && ['ADMINISTRADOR', 'GESTOR_COMERCIAL', 'COMERCIAL'].includes(user.role);
+
+  const clearQualified = async () => {
+    if (!canClearQualified || clearingQualified) return;
+    const current = getStoredData<Opportunity[]>('vibe_opps', []);
+    const remaining = current.filter(opp => canonicalStage(opp.stage) !== 'QUALIFICADO');
+    const count = current.length - remaining.length;
+    if (!count) return;
+    const label = count === 1 ? '1 oportunidade' : `${count} oportunidades`;
+    if (!window.confirm(`Remover ${label} da etapa Qualificado, independentemente dos filtros? Os leads e as empresas cadastrados serão mantidos.`)) return;
+
+    setClearingQualified(true);
+    setSaveError('');
+    setClearStatus('');
+    try {
+      await saveOpportunities(remaining);
+      setClearStatus(`${label} ${count === 1 ? 'removida' : 'removidas'} do Pipeline.`);
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : 'Não foi possível limpar a etapa Qualificado.');
+    } finally {
+      setClearingQualified(false);
+    }
+  };
+
+  const copyText = async (text: string) => {
+    setCopyStatus('');
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyStatus('Texto copiado. O envio ainda não foi confirmado.');
+    } catch {
+      setCopyStatus('Não foi possível copiar o texto.');
+    }
+  };
+
+  const confirmSend = async () => {
+    if (!pendingLeadId || confirmingSend) return;
+    const lead = leads.find(item => item.id === pendingLeadId);
+    if (!lead || lead.status === 'ABORDADO_WHATSAPP') { setPendingLeadId(null); return; }
+    setConfirmingSend(true);
+    setSaveError('');
+    try {
+      await saveLeads(leads.map(item => item.id === pendingLeadId
+        ? { ...item, status: 'ABORDADO_WHATSAPP', updatedAt: new Date().toISOString() }
+        : item));
+      setPendingLeadId(null);
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : 'Não foi possível confirmar o envio.');
+    } finally {
+      setConfirmingSend(false);
+    }
+  };
 
   const handleStageChangeInitiate = (oppId: string, targetStage: string) => {
     if (targetStage !== 'FECHADO_GANHO' && targetStage !== 'FECHADO_PERDIDO') {
@@ -137,6 +196,8 @@ export default function PipelinePage() {
   return (
     <div className="p-6 lg:p-8 space-y-6">
       {saveError && <p role="alert" className="text-rose-400">{saveError}</p>}
+      {clearStatus && <p role="status" className="text-success">{clearStatus}</p>}
+      {copyStatus && <p role="status" className="text-slate-200">{copyStatus}</p>}
       {/* 1. Header & Summary Bar */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-white/[0.06]">
         <div>
@@ -249,6 +310,16 @@ export default function PipelinePage() {
                     </button>
                   )}
                 </div>
+                {col.id === 'QUALIFICADO' && canClearQualified && (
+                  <button
+                    type="button"
+                    onClick={clearQualified}
+                    disabled={clearingQualified || qualifiedCount === 0}
+                    className="min-h-10 self-start rounded-md px-2 text-xs font-medium text-error hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:text-muted-foreground disabled:opacity-60"
+                  >
+                    {clearingQualified ? 'Limpando…' : 'Limpar qualificados'}
+                  </button>
+                )}
 
                 <div className="flex items-center justify-between text-[11px] text-slate-400 px-0.5">
                   <span>Subtotal</span>
@@ -266,6 +337,10 @@ export default function PipelinePage() {
                   ) : (
                     colOpps.map((opp) => {
                       const isDelayed = Boolean(opp.nextActionDate && new Date(opp.nextActionDate).getTime() < Date.now());
+                      const lead = leads.find(item => item.id === opp.leadId);
+                      const analysis = lead?.analysis;
+                      const whatsappLink = analysis?.linkWhatsApp && /^https:\/\/wa\.me\/[1-9]\d*(?:\?text=[^#]*)?$/.test(analysis.linkWhatsApp)
+                        ? analysis.linkWhatsApp : null;
                       return (
                         <div
                           key={opp.id}
@@ -308,6 +383,16 @@ export default function PipelinePage() {
 
                           {/* Card Footer: Stage Advance Dropdown */}
                           <a className="text-xs text-cyan-300 underline focus-visible:ring-2 focus-visible:ring-cyan-400" href={`/propostas?leadId=${encodeURIComponent(opp.leadId || '')}&opportunityId=${encodeURIComponent(opp.id)}`}>Diagnóstico e rascunhos de proposta</a>
+                          {analysis && (analysis.textoAbordagem || whatsappLink) && (
+                            <div className="flex flex-col gap-2 text-xs text-slate-200">
+                              {analysis.textoAbordagem && <>
+                                <p className="whitespace-pre-wrap">{analysis.textoAbordagem}</p>
+                                <button type="button" onClick={() => copyText(analysis.textoAbordagem!)} className="rounded border border-slate-500 p-2 text-left focus-visible:ring-2 focus-visible:ring-offset-2">Copiar texto</button>
+                              </>}
+                              {whatsappLink && <a href={whatsappLink} target="_blank" rel="noopener noreferrer" className="rounded border border-slate-500 p-2 focus-visible:ring-2 focus-visible:ring-offset-2">Abrir WhatsApp</a>}
+                              {lead && lead.status !== 'ABORDADO_WHATSAPP' && <button type="button" onClick={() => setPendingLeadId(lead.id)} className="rounded border border-slate-500 p-2 text-left focus-visible:ring-2 focus-visible:ring-offset-2">Confirmar envio</button>}
+                            </div>
+                          )}
                           {col.id !== 'FECHADO_GANHO' && (
                             <div className="flex items-center justify-between pt-1 text-[11px]">
                               <select
@@ -342,6 +427,17 @@ export default function PipelinePage() {
           })}
         </div>
       </div>
+
+      {pendingLeadId && <div role="dialog" aria-modal="true" aria-labelledby="confirm-send-title" className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+        <div className="rounded-xl border border-slate-500 bg-slate-900 p-5 text-slate-100 space-y-4 max-w-md">
+          <h2 id="confirm-send-title" className="font-semibold">Confirmar envio pelo WhatsApp</h2>
+          <p>Confirme somente após enviar manualmente a mensagem. Copiar o texto ou abrir o WhatsApp não comprova o envio.</p>
+          <div className="flex gap-2">
+            <button type="button" disabled={confirmingSend} onClick={() => setPendingLeadId(null)} className="rounded border border-slate-500 p-2 focus-visible:ring-2 focus-visible:ring-offset-2">Cancelar</button>
+            <button type="button" disabled={confirmingSend} onClick={confirmSend} className="rounded bg-cyan-500 p-2 text-slate-950 focus-visible:ring-2 focus-visible:ring-offset-2 disabled:opacity-50">Sim, confirmar envio</button>
+          </div>
+        </div>
+      </div>}
 
       {/* Mandatory Next Action Modal */}
       {pendingMove && (
